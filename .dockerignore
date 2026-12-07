@@ -1,0 +1,13 @@
+node_modules
+npm-debug.log*
+.git
+.gitignore
+.env
+.env.*
+.wwebjs_auth
+.wwebjs_cache
+*.log
+Dockerfile
+.dockerignore
+render.yaml
+Project.md

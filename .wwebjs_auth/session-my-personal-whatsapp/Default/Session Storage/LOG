@@ -1,3 +1,2 @@
-2026/12/07-10:51:24.371 1f38 Reusing MANIFEST D:\Aadil\product\.wwebjs_auth\session-my-personal-whatsapp\Default\Session Storage/MANIFEST-000001
-2026/12/07-10:51:24.373 1f38 Recovering log #3
-2026/12/07-10:51:24.376 1f38 Reusing old log D:\Aadil\product\.wwebjs_auth\session-my-personal-whatsapp\Default\Session Storage/000003.log 
+2026/12/07-16:48:22.194 5aa4 Creating DB D:\ADA Projects\ada-works\.wwebjs_auth\session-my-personal-whatsapp\Default\Session Storage since it was missing.
+2026/12/07-16:48:22.199 5aa4 Reusing MANIFEST D:\ADA Projects\ada-works\.wwebjs_auth\session-my-personal-whatsapp\Default\Session Storage/MANIFEST-000001

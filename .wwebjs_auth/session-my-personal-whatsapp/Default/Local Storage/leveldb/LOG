@@ -1,3 +1,4 @@
-2026/12/07-10:51:23.825 1f38 Reusing MANIFEST D:\Aadil\product\.wwebjs_auth\session-my-personal-whatsapp\Default\Local Storage\leveldb/MANIFEST-000001
-2026/12/07-10:51:23.827 1f38 Recovering log #3
-2026/12/07-10:51:23.829 1f38 Reusing old log D:\Aadil\product\.wwebjs_auth\session-my-personal-whatsapp\Default\Local Storage\leveldb/000003.log 
+2026/12/07-16:48:22.060 5aa4 Creating DB D:\ADA Projects\ada-works\.wwebjs_auth\session-my-personal-whatsapp\Default\Local Storage\leveldb since it was missing.
+2026/12/07-16:48:22.068 5aa4 Reusing MANIFEST D:\ADA Projects\ada-works\.wwebjs_auth\session-my-personal-whatsapp\Default\Local Storage\leveldb/MANIFEST-000001
+2026/12/07-16:48:22.069 5aa4 Recovering log #3
+2026/12/07-16:48:22.072 5aa4 Reusing old log D:\ADA Projects\ada-works\.wwebjs_auth\session-my-personal-whatsapp\Default\Local Storage\leveldb/000003.log 
