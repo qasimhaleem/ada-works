@@ -1,4 +1,3 @@
-2026/12/07-16:48:22.032 58f0 Creating DB D:\ADA Projects\ada-works\.wwebjs_auth\session-my-personal-whatsapp\Default\Site Characteristics Database since it was missing.
-2026/12/07-16:48:22.034 58f0 Reusing MANIFEST D:\ADA Projects\ada-works\.wwebjs_auth\session-my-personal-whatsapp\Default\Site Characteristics Database/MANIFEST-000001
-2026/12/07-16:48:22.034 58f0 Recovering log #3
-2026/12/07-16:48:22.035 58f0 Reusing old log D:\ADA Projects\ada-works\.wwebjs_auth\session-my-personal-whatsapp\Default\Site Characteristics Database/000003.log 
+2026/12/08-00:14:59.335 21ec Reusing MANIFEST D:\ADA Projects\ada-works\.wwebjs_auth\session-my-personal-whatsapp\Default\Site Characteristics Database/MANIFEST-000001
+2026/12/08-00:14:59.335 21ec Recovering log #3
+2026/12/08-00:14:59.335 21ec Reusing old log D:\ADA Projects\ada-works\.wwebjs_auth\session-my-personal-whatsapp\Default\Site Characteristics Database/000003.log 

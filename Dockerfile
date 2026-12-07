@@ -10,6 +10,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 # Tell Puppeteer to use the system Chromium and skip downloading bundled Chrome
 ENV NODE_ENV=production \
+    NODE_OPTIONS="--max-old-space-size=160" \
     PUPPETEER_SKIP_DOWNLOAD=true \
     PUPPETEER_SKIP_CHROMIUM_DOWNLOAD=true \
     PUPPETEER_EXECUTABLE_PATH=/usr/bin/chromium

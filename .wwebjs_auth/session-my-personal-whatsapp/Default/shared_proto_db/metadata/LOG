@@ -1,4 +1,3 @@
-2026/12/07-16:48:22.203 74d4 Creating DB D:\ADA Projects\ada-works\.wwebjs_auth\session-my-personal-whatsapp\Default\shared_proto_db\metadata since it was missing.
-2026/12/07-16:48:22.206 74d4 Reusing MANIFEST D:\ADA Projects\ada-works\.wwebjs_auth\session-my-personal-whatsapp\Default\shared_proto_db\metadata/MANIFEST-000001
-2026/12/07-16:48:22.206 74d4 Recovering log #3
-2026/12/07-16:48:22.207 74d4 Reusing old log D:\ADA Projects\ada-works\.wwebjs_auth\session-my-personal-whatsapp\Default\shared_proto_db\metadata/000003.log 
+2026/12/08-00:14:59.548 6c18 Reusing MANIFEST D:\ADA Projects\ada-works\.wwebjs_auth\session-my-personal-whatsapp\Default\shared_proto_db\metadata/MANIFEST-000001
+2026/12/08-00:14:59.548 6c18 Recovering log #3
+2026/12/08-00:14:59.549 6c18 Reusing old log D:\ADA Projects\ada-works\.wwebjs_auth\session-my-personal-whatsapp\Default\shared_proto_db\metadata/000003.log 

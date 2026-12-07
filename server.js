@@ -9,7 +9,8 @@ const HOST = "0.0.0.0";
 
 // CORS configuration (set ALLOWED_ORIGINS on Render to your Vercel URL, e.g. https://your-app.vercel.app)
 const allowedOrigins = (process.env.ALLOWED_ORIGINS || "*")
-    .split(",")
+    .replace(/["']/g, "")
+    .split(/[\s,]+/)
     .map((origin) => origin.trim().replace(/\/+$/, ""))
     .filter(Boolean);
 
@@ -70,7 +71,7 @@ if (process.env.AUTH_DATA_PATH) {
     authConfig.dataPath = process.env.AUTH_DATA_PATH;
 }
 
-// Puppeteer config optimized for Render/Docker Linux containers
+// Puppeteer config optimized for low-memory Render/Docker Linux containers
 const puppeteerConfig = {
     headless: true,
     args: [
@@ -80,7 +81,18 @@ const puppeteerConfig = {
         "--disable-accelerated-2d-canvas",
         "--no-first-run",
         "--no-zygote",
-        "--disable-gpu"
+        "--disable-gpu",
+        "--disable-software-rasterizer",
+        "--disable-extensions",
+        "--disable-default-apps",
+        "--disable-sync",
+        "--disable-translate",
+        "--disable-background-networking",
+        "--mute-audio",
+        "--no-default-browser-check",
+        "--renderer-process-limit=1",
+        "--disable-features=TranslateUI,IsolateOrigins,site-per-process",
+        "--js-flags=--max-old-space-size=256"
     ]
 };
 
