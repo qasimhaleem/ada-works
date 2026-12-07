@@ -1,0 +1,76 @@
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>WhatsApp QR Dashboard</title>
+    <link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+<div class="dashboard">
+
+    <header>
+        <div class="logo">W</div>
+        <div>
+            <h1>WhatsApp Connect</h1>
+            <p>Personal Messaging Dashboard</p>
+        </div>
+    </header>
+
+    <div class="connection-card">
+        <h2>WhatsApp Connection</h2>
+
+        <div class="status">
+            <span id="statusDot"></span>
+            <span id="statusText">Connecting to server...</span>
+        </div>
+
+        <div class="qr-container" id="qrContainer">
+            <div class="loader"></div>
+            <p>Waiting for QR code...</p>
+        </div>
+
+        <p class="instructions" id="instructions">
+            Open WhatsApp on your phone, go to Linked Devices
+            and scan this QR code.
+        </p>
+    </div>
+
+    <div class="message-card">
+
+        <h2>Send Direct Message</h2>
+
+        <label>WhatsApp Number</label>
+        <input
+            type="tel"
+            id="phone"
+            placeholder="923001234567"
+        >
+
+        <small>Include country code, without + sign.</small>
+
+        <label>Your Message</label>
+        <textarea
+            id="message"
+            placeholder="Write your message here..."
+        ></textarea>
+
+        <button id="sendButton" onclick="sendMessage()" disabled>
+            Send Message
+        </button>
+
+        <div id="result"></div>
+
+    </div>
+
+    <footer>
+        WhatsApp Personal Messaging System
+    </footer>
+
+</div>
+
+<script src="script.js"></script>
+</body>
+</html>
