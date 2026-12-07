@@ -3,7 +3,7 @@
 // Paste your Render backend URL below (without a trailing slash)
 // Example: "https://ada-works-whatsapp-backend.onrender.com"
 // ============================================================
-const RENDER_BACKEND_URL = "";
+const RENDER_BACKEND_URL = "https://ada-works-whatsapp-backend.onrender.com";
 
 const isLocalhost =
     window.location.hostname === "localhost" ||
