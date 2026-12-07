@@ -1,19 +1,19 @@
 // ============================================================
-// AFTER DEPLOYING TO RENDER:
-// Paste your Render backend URL below (without a trailing slash)
-// Example: "https://ada-works-whatsapp-backend.onrender.com"
+// Backend URL deployed on Railway (without a trailing slash)
 // ============================================================
-const RENDER_BACKEND_URL = "https://ada-works-whatsapp-backend.onrender.com";
+const BACKEND_URL = "https://ada-works-production.up.railway.app";
 
 const isLocalhost =
     window.location.hostname === "localhost" ||
     window.location.hostname === "127.0.0.1";
-const isRenderHost = window.location.hostname.endsWith(".onrender.com");
+const isBackendHost =
+    window.location.hostname.endsWith(".up.railway.app") ||
+    window.location.hostname.endsWith(".onrender.com");
 
 const API_BASE_URL =
-    isLocalhost || isRenderHost
+    isLocalhost || isBackendHost
         ? ""
-        : RENDER_BACKEND_URL.trim().replace(/\/+$/, "");
+        : BACKEND_URL.trim().replace(/\/+$/, "");
 
 const statusText = document.getElementById("statusText");
 const statusDot = document.getElementById("statusDot");
@@ -26,7 +26,7 @@ let previousQR = "";
 let pollTimer = null;
 
 function isBackendConfigured() {
-    return isLocalhost || isRenderHost || Boolean(API_BASE_URL);
+    return isLocalhost || isBackendHost || Boolean(API_BASE_URL);
 }
 
 async function updateStatus() {
@@ -35,7 +35,7 @@ async function updateStatus() {
         statusDot.style.background = "orange";
         sendButton.disabled = true;
         qrContainer.innerHTML =
-            "<p>Set <strong>RENDER_BACKEND_URL</strong> in <code>public/script.js</code> to your Render service URL and redeploy Vercel.</p>";
+            "<p>Set <strong>BACKEND_URL</strong> in <code>public/script.js</code> to your backend URL and redeploy Vercel.</p>";
         return;
     }
 
@@ -123,7 +123,7 @@ function escapeHTML(value) {
 
 async function sendMessage() {
     if (!isBackendConfigured()) {
-        result.innerText = "Set RENDER_BACKEND_URL in public/script.js first.";
+        result.innerText = "Set BACKEND_URL in public/script.js first.";
         result.style.color = "red";
         return;
     }
