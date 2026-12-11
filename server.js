@@ -251,8 +251,27 @@ app.post("/api/reconnect", requireApiKey, async (req, res) => {
     }
 });
 
+// Cache verified WhatsApp WIDs to speed up repeated sends and avoid slow lookup round-trips
+const verifiedNumberCache = new Map();
+const MAX_NUMBER_CACHE = 2000;
+
+function withTimeout(promise, ms, label) {
+    let timer;
+    return Promise.race([
+        promise,
+        new Promise((_, reject) => {
+            timer = setTimeout(() => {
+                const err = new Error(`${label} timed out after ${ms}ms`);
+                err.isTimeout = true;
+                reject(err);
+            }, ms);
+        })
+    ]).finally(() => clearTimeout(timer));
+}
+
 // SEND MESSAGE API (accepts either { phone, message } or { to, message })
 app.post("/api/send", requireApiKey, async (req, res) => {
+    const startedAt = Date.now();
     try {
         if (status !== "connected") {
             return res.status(503).json({
@@ -284,33 +303,61 @@ app.post("/api/send", requireApiKey, async (req, res) => {
             });
         }
 
-        // Check WhatsApp number
-        const numberId = await client.getNumberId(phone);
+        // Resolve WhatsApp chat ID (use cache first; fallback to @c.us if lookup is slow during initial sync)
+        let chatId = verifiedNumberCache.get(phone);
+        const lookupStart = Date.now();
+        if (!chatId) {
+            try {
+                const numberId = await withTimeout(
+                    client.getNumberId(phone),
+                    10000,
+                    "WhatsApp number lookup"
+                );
 
-        if (!numberId) {
-            return res.status(404).json({
-                success: false,
-                message: "This number is not registered on WhatsApp."
-            });
+                if (!numberId) {
+                    return res.status(404).json({
+                        success: false,
+                        message: "This number is not registered on WhatsApp."
+                    });
+                }
+
+                chatId = numberId._serialized;
+                if (verifiedNumberCache.size >= MAX_NUMBER_CACHE) {
+                    const firstKey = verifiedNumberCache.keys().next().value;
+                    if (firstKey) verifiedNumberCache.delete(firstKey);
+                }
+                verifiedNumberCache.set(phone, chatId);
+            } catch (lookupErr) {
+                if (lookupErr.isTimeout) {
+                    console.warn(`[send] getNumberId timed out for ${phone}, falling back to ${phone}@c.us`);
+                    chatId = `${phone}@c.us`;
+                } else {
+                    throw lookupErr;
+                }
+            }
         }
+        const lookupMs = Date.now() - lookupStart;
 
-        // Send direct message
-        const result = await client.sendMessage(
-            numberId._serialized,
-            message
+        // Send direct message with sendSeen: false (avoids slow/hanging sendSeen call in WhatsApp Web)
+        const sendStart = Date.now();
+        const result = await withTimeout(
+            client.sendMessage(chatId, message, { sendSeen: false }),
+            40000,
+            "WhatsApp message delivery"
         );
+        const sendMs = Date.now() - sendStart;
 
-        console.log("Message sent:", phone);
+        console.log(`Message sent: ${phone} (lookup=${lookupMs}ms, send=${sendMs}ms, total=${Date.now() - startedAt}ms)`);
 
         return res.json({
             success: true,
             message: "Message sent successfully!",
-            messageId: result.id._serialized
+            messageId: result?.id?._serialized || null
         });
     } catch (error) {
-        console.error("Send Error:", error);
+        console.error(`Send Error (${Date.now() - startedAt}ms):`, error);
 
-        return res.status(500).json({
+        return res.status(error.isTimeout ? 504 : 500).json({
             success: false,
             message: error.message
         });
