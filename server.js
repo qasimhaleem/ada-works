@@ -1,5 +1,6 @@
 const crypto = require("crypto");
 const fs = require("fs");
+const path = require("path");
 const express = require("express");
 const { Client, LocalAuth } = require("whatsapp-web.js");
 const QRCode = require("qrcode");
@@ -93,14 +94,54 @@ const executablePath = resolveExecutablePath();
 let status = "initializing";
 let qrImage = null;
 let errorMessage = "";
+let connectedPhone = null;
+let connectedName = null;
 
-// LocalAuth config (supports optional Render Persistent Disk via AUTH_DATA_PATH)
-const authConfig = {
-    clientId: process.env.WHATSAPP_CLIENT_ID || "my-personal-whatsapp"
-};
+// LocalAuth config (supports optional Render/Railway Persistent Volume via AUTH_DATA_PATH)
+const clientId = process.env.WHATSAPP_CLIENT_ID || "my-personal-whatsapp";
+const authConfig = { clientId };
 
 if (process.env.AUTH_DATA_PATH) {
     authConfig.dataPath = process.env.AUTH_DATA_PATH;
+}
+
+function getSessionDir() {
+    const baseDir = authConfig.dataPath || path.join(process.cwd(), ".wwebjs_auth");
+    return path.join(baseDir, `session-${clientId}`);
+}
+
+// Remove stale Chromium singleton lock files that survive container restarts/redeploys (prevents Code: 21)
+function clearChromiumLocks() {
+    const sessionDir = getSessionDir();
+    const lockNames = ["SingletonLock", "SingletonSocket", "SingletonCookie", "DevToolsActivePort"];
+    const dirsToCheck = [sessionDir, path.join(sessionDir, "Default")];
+
+    for (const dir of dirsToCheck) {
+        for (const name of lockNames) {
+            const target = path.join(dir, name);
+            try {
+                if (fs.existsSync(target) || fs.lstatSync(target)) {
+                    fs.rmSync(target, { force: true });
+                    console.log(`Cleared stale Chromium lock: ${target}`);
+                }
+            } catch {
+                // File does not exist or already removed
+            }
+        }
+    }
+}
+
+// Wipe saved WhatsApp session when logging out or switching numbers
+function wipeSessionDir() {
+    const sessionDir = getSessionDir();
+    try {
+        if (fs.existsSync(sessionDir)) {
+            fs.rmSync(sessionDir, { recursive: true, force: true });
+            console.log(`Cleared WhatsApp session directory: ${sessionDir}`);
+        }
+    } catch (err) {
+        console.warn("Session cleanup warning:", err.message);
+    }
 }
 
 // Puppeteer config optimized for low-memory Render/Docker Linux containers
@@ -167,28 +208,90 @@ client.on("ready", () => {
     status = "connected";
     qrImage = null;
     errorMessage = "";
+    connectedPhone = client.info?.wid?.user || null;
+    connectedName = client.info?.pushname || null;
 
-    console.log("WhatsApp is connected!");
+    console.log(`WhatsApp is connected! (${connectedPhone || "unknown"})`);
 });
 
-// DISCONNECTED EVENT
+// DISCONNECTED EVENT (auto-recover cleanly if user unlinks device from phone)
 client.on("disconnected", (reason) => {
+    console.log("WhatsApp disconnected:", reason);
     status = "disconnected";
     qrImage = null;
+    connectedPhone = null;
+    connectedName = null;
+    verifiedNumberCache.clear();
 
-    console.log("WhatsApp disconnected:", reason);
+    if (!isShuttingDown && !isReinitializing) {
+        const wasLoggedOut = String(reason || "").toUpperCase().includes("LOGOUT");
+        setTimeout(() => {
+            if (!isShuttingDown && !isReinitializing) {
+                safeRestartClient({ wipeSession: wasLoggedOut });
+            }
+        }, 1500).unref();
+    }
 });
 
-// AUTH FAILURE
+// AUTH FAILURE (wipe stale session and generate a fresh QR code)
 client.on("auth_failure", (message) => {
     status = "error";
     errorMessage = message;
     qrImage = null;
+    connectedPhone = null;
+    connectedName = null;
+    verifiedNumberCache.clear();
 
     console.log("Authentication failed:", message);
+
+    if (!isShuttingDown && !isReinitializing) {
+        setTimeout(() => {
+            if (!isShuttingDown && !isReinitializing) {
+                safeRestartClient({ wipeSession: true });
+            }
+        }, 1500).unref();
+    }
 });
 
-// HEALTH CHECK API (used by Render to verify the service is live)
+// Safe serialized restart helper (prevents overlapping Chromium launches & Code: 21 lock errors)
+let isReinitializing = false;
+
+async function safeRestartClient({ wipeSession = false } = {}) {
+    if (isReinitializing || isShuttingDown) return;
+    isReinitializing = true;
+    status = "initializing";
+    qrImage = null;
+    errorMessage = "";
+    connectedPhone = null;
+    connectedName = null;
+    verifiedNumberCache.clear();
+
+    try {
+        try {
+            await client.destroy();
+        } catch (destroyErr) {
+            console.warn("Client destroy warning:", destroyErr.message);
+        }
+
+        // Wait briefly for Chromium process handles to release before cleaning locks
+        await new Promise((resolve) => setTimeout(resolve, 1000));
+
+        if (wipeSession) {
+            wipeSessionDir();
+        }
+        clearChromiumLocks();
+
+        await client.initialize();
+    } catch (error) {
+        status = "error";
+        errorMessage = error.message;
+        console.error("WhatsApp Restart Error:", error);
+    } finally {
+        isReinitializing = false;
+    }
+}
+
+// HEALTH CHECK API (used by Render/Railway to verify the service is live)
 app.get("/health", (req, res) => {
     res.status(200).json({
         ok: true,
@@ -201,13 +304,14 @@ app.get("/api/status", requireApiKey, (req, res) => {
     res.json({
         status: status,
         qr: qrImage,
-        error: errorMessage
+        error: errorMessage,
+        connectedPhone,
+        connectedName
     });
 });
 
-// RECONNECT API (re-initializes WhatsApp session if disconnected or errored)
-let isReinitializing = false;
-app.post("/api/reconnect", requireApiKey, async (req, res) => {
+// RECONNECT API (clears stale locks and re-initializes WhatsApp session)
+app.post("/api/reconnect", requireApiKey, (req, res) => {
     if (status === "connected" || status === "authenticated") {
         return res.json({
             success: true,
@@ -224,31 +328,42 @@ app.post("/api/reconnect", requireApiKey, async (req, res) => {
         });
     }
 
-    isReinitializing = true;
-    status = "initializing";
-    qrImage = null;
-    errorMessage = "";
+    res.status(202).json({
+        success: true,
+        status: "initializing",
+        message: "Clearing locks and re-initializing WhatsApp session..."
+    });
+
+    safeRestartClient({ wipeSession: false });
+});
+
+// LOGOUT / SWITCH NUMBER API (logs out current WhatsApp number and generates a fresh QR code)
+app.post("/api/logout", requireApiKey, async (req, res) => {
+    if (isReinitializing) {
+        return res.status(202).json({
+            success: true,
+            status,
+            message: "WhatsApp reset is already in progress. Please wait for the new QR code."
+        });
+    }
 
     res.status(202).json({
         success: true,
-        status,
-        message: "Re-initializing WhatsApp session..."
+        status: "initializing",
+        message: "Logging out current WhatsApp session and generating a new QR code..."
     });
 
     try {
-        try {
-            await client.destroy();
-        } catch (destroyErr) {
-            console.warn("Reconnect destroy warning:", destroyErr.message);
+        if (status === "connected" || status === "authenticated") {
+            await withTimeout(client.logout(), 8000, "WhatsApp logout").catch((err) => {
+                console.warn("Logout warning (proceeding with local wipe):", err.message);
+            });
         }
-        await client.initialize();
-    } catch (error) {
-        status = "error";
-        errorMessage = error.message;
-        console.error("WhatsApp Reconnect Error:", error);
-    } finally {
-        isReinitializing = false;
+    } catch (err) {
+        console.warn("Logout outer warning:", err.message);
     }
+
+    safeRestartClient({ wipeSession: true });
 });
 
 // Cache verified WhatsApp WIDs to speed up repeated sends and avoid slow lookup round-trips
@@ -373,7 +488,8 @@ const server = app.listen(PORT, HOST, () => {
     console.log("--------------------------------");
 });
 
-// START WHATSAPP CLIENT
+// START WHATSAPP CLIENT (always clear stale Chromium lock files left by previous containers first)
+clearChromiumLocks();
 client.initialize().catch((error) => {
     status = "error";
     errorMessage = error.message;
