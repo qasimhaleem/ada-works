@@ -11,3 +11,5 @@ services:
         value: "*"
       - key: WHATSAPP_CLIENT_ID
         value: my-personal-whatsapp
+      - key: API_KEY
+        sync: false

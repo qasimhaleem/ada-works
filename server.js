@@ -1,3 +1,4 @@
+const crypto = require("crypto");
 const fs = require("fs");
 const express = require("express");
 const { Client, LocalAuth } = require("whatsapp-web.js");
@@ -6,6 +7,7 @@ const QRCode = require("qrcode");
 const app = express();
 const PORT = process.env.PORT || 3000;
 const HOST = "0.0.0.0";
+const API_KEY = (process.env.API_KEY || process.env.WHATSAPP_API_KEY || "").trim();
 
 // CORS configuration (set ALLOWED_ORIGINS on Render to your Vercel URL, e.g. https://your-app.vercel.app)
 const allowedOrigins = (process.env.ALLOWED_ORIGINS || "*")
@@ -25,7 +27,7 @@ app.use((req, res, next) => {
     }
 
     res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
-    res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization");
+    res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization, x-api-key");
 
     if (req.method === "OPTIONS") {
         return res.sendStatus(204);
@@ -37,6 +39,36 @@ app.use((req, res, next) => {
 // Middleware
 app.use(express.json({ limit: "20kb" }));
 app.use(express.static("public"));
+
+// Optional API key guard for /api/* routes (set API_KEY on Railway/Render for secure backend-to-backend access)
+function safeEqual(a, b) {
+    const bufA = Buffer.from(String(a || ""));
+    const bufB = Buffer.from(String(b || ""));
+    if (bufA.length !== bufB.length) return false;
+    return crypto.timingSafeEqual(bufA, bufB);
+}
+
+function requireApiKey(req, res, next) {
+    if (!API_KEY) {
+        return next();
+    }
+
+    const authHeader = String(req.headers.authorization || "");
+    const bearerToken = authHeader.toLowerCase().startsWith("bearer ")
+        ? authHeader.slice(7).trim()
+        : "";
+    const headerKey = String(req.headers["x-api-key"] || "").trim();
+    const provided = bearerToken || headerKey;
+
+    if (!provided || !safeEqual(provided, API_KEY)) {
+        return res.status(401).json({
+            success: false,
+            message: "Unauthorized: invalid or missing API key."
+        });
+    }
+
+    next();
+}
 
 // Resolve Chromium/Chrome path across Render (Linux/Docker) and local Windows dev
 function resolveExecutablePath() {
@@ -165,7 +197,7 @@ app.get("/health", (req, res) => {
 });
 
 // STATUS API
-app.get("/api/status", (req, res) => {
+app.get("/api/status", requireApiKey, (req, res) => {
     res.json({
         status: status,
         qr: qrImage,
@@ -173,8 +205,54 @@ app.get("/api/status", (req, res) => {
     });
 });
 
-// SEND MESSAGE API
-app.post("/api/send", async (req, res) => {
+// RECONNECT API (re-initializes WhatsApp session if disconnected or errored)
+let isReinitializing = false;
+app.post("/api/reconnect", requireApiKey, async (req, res) => {
+    if (status === "connected" || status === "authenticated") {
+        return res.json({
+            success: true,
+            status,
+            message: "WhatsApp is already connected."
+        });
+    }
+
+    if (isReinitializing) {
+        return res.status(202).json({
+            success: true,
+            status,
+            message: "Reconnection already in progress."
+        });
+    }
+
+    isReinitializing = true;
+    status = "initializing";
+    qrImage = null;
+    errorMessage = "";
+
+    res.status(202).json({
+        success: true,
+        status,
+        message: "Re-initializing WhatsApp session..."
+    });
+
+    try {
+        try {
+            await client.destroy();
+        } catch (destroyErr) {
+            console.warn("Reconnect destroy warning:", destroyErr.message);
+        }
+        await client.initialize();
+    } catch (error) {
+        status = "error";
+        errorMessage = error.message;
+        console.error("WhatsApp Reconnect Error:", error);
+    } finally {
+        isReinitializing = false;
+    }
+});
+
+// SEND MESSAGE API (accepts either { phone, message } or { to, message })
+app.post("/api/send", requireApiKey, async (req, res) => {
     try {
         if (status !== "connected") {
             return res.status(503).json({
@@ -183,7 +261,9 @@ app.post("/api/send", async (req, res) => {
             });
         }
 
-        let { phone, message } = req.body || {};
+        const body = req.body || {};
+        let phone = body.phone !== undefined ? body.phone : body.to;
+        let message = body.message;
 
         phone = String(phone || "").replace(/\D/g, "");
         message = String(message || "").trim();
