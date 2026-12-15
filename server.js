@@ -90,12 +90,31 @@ function resolveExecutablePath() {
 
 const executablePath = resolveExecutablePath();
 
-// WhatsApp status
+// WhatsApp status & lifecycle state
 let status = "initializing";
 let qrImage = null;
 let errorMessage = "";
 let connectedPhone = null;
 let connectedName = null;
+let client = null;
+let clientGeneration = 0;
+let isReinitializing = false;
+let isShuttingDown = false;
+let autoRetryTimer = null;
+let consecutiveInitFailures = 0;
+
+const MAX_AUTO_RETRIES = 3;
+const AUTH_TIMEOUT_MS = Number(process.env.WHATSAPP_AUTH_TIMEOUT_MS) || 120000;
+const CHROMIUM_MAX_OLD_SPACE_SIZE = Number(process.env.CHROMIUM_MAX_OLD_SPACE_SIZE) || 384;
+const USER_AGENT =
+    process.env.WHATSAPP_USER_AGENT ||
+    (process.platform === "win32"
+        ? "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        : "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36");
+
+// Cache verified WhatsApp WIDs to speed up repeated sends and avoid slow lookup round-trips
+const verifiedNumberCache = new Map();
+const MAX_NUMBER_CACHE = 2000;
 
 // LocalAuth config (supports optional Render/Railway Persistent Volume via AUTH_DATA_PATH)
 const clientId = process.env.WHATSAPP_CLIENT_ID || "my-personal-whatsapp";
@@ -120,10 +139,9 @@ function clearChromiumLocks() {
         for (const name of lockNames) {
             const target = path.join(dir, name);
             try {
-                if (fs.existsSync(target) || fs.lstatSync(target)) {
-                    fs.rmSync(target, { force: true });
-                    console.log(`Cleared stale Chromium lock: ${target}`);
-                }
+                fs.lstatSync(target);
+                fs.rmSync(target, { force: true });
+                console.log(`Cleared stale Chromium lock: ${target}`);
             } catch {
                 // File does not exist or already removed
             }
@@ -144,121 +162,206 @@ function wipeSessionDir() {
     }
 }
 
-// Puppeteer config optimized for low-memory Render/Docker Linux containers
-const puppeteerConfig = {
-    headless: true,
-    args: [
-        "--no-sandbox",
-        "--disable-setuid-sandbox",
-        "--disable-dev-shm-usage",
-        "--disable-accelerated-2d-canvas",
-        "--no-first-run",
-        "--no-zygote",
-        "--disable-gpu",
-        "--disable-software-rasterizer",
-        "--disable-extensions",
-        "--disable-default-apps",
-        "--disable-sync",
-        "--disable-translate",
-        "--disable-background-networking",
-        "--mute-audio",
-        "--no-default-browser-check",
-        "--renderer-process-limit=1",
-        "--disable-features=TranslateUI,IsolateOrigins,site-per-process",
-        "--js-flags=--max-old-space-size=256"
-    ]
-};
+// Build fresh Puppeteer config per Client instance so LocalAuth mutations never leak across restarts
+function buildPuppeteerConfig() {
+    const config = {
+        headless: true,
+        protocolTimeout: 120000,
+        args: [
+            "--no-sandbox",
+            "--disable-setuid-sandbox",
+            "--disable-dev-shm-usage",
+            "--disable-accelerated-2d-canvas",
+            "--no-first-run",
+            "--no-zygote",
+            "--disable-gpu",
+            "--disable-software-rasterizer",
+            "--disable-extensions",
+            "--disable-default-apps",
+            "--disable-sync",
+            "--disable-translate",
+            "--mute-audio",
+            "--no-default-browser-check",
+            "--disable-features=TranslateUI",
+            `--js-flags=--max-old-space-size=${CHROMIUM_MAX_OLD_SPACE_SIZE}`
+        ]
+    };
 
-if (executablePath) {
-    puppeteerConfig.executablePath = executablePath;
+    if (executablePath) {
+        config.executablePath = executablePath;
+    }
+
+    return config;
 }
 
-// WhatsApp Client
-const client = new Client({
-    authStrategy: new LocalAuth(authConfig),
-    puppeteer: puppeteerConfig
-});
+function clearAutoRetryTimer() {
+    if (autoRetryTimer) {
+        clearTimeout(autoRetryTimer);
+        autoRetryTimer = null;
+    }
+}
 
-// QR CODE EVENT
-client.on("qr", async (qr) => {
+async function destroyClientSafe(targetClient) {
+    if (!targetClient) return;
+
+    const browserProcess = targetClient.pupBrowser?.process?.();
+    targetClient.removeAllListeners();
+
     try {
-        qrImage = await QRCode.toDataURL(qr);
-        status = "scan_qr";
+        await withTimeout(targetClient.destroy(), 8000, "WhatsApp client destroy");
+    } catch (destroyErr) {
+        console.warn("Client destroy warning:", destroyErr.message);
+    }
+
+    // Force-kill Chromium if it survived destroy() so profile locks and RAM are released immediately
+    if (browserProcess && browserProcess.exitCode === null && !browserProcess.killed) {
+        try {
+            browserProcess.kill("SIGKILL");
+            console.warn("Force-killed lingering Chromium process");
+            await new Promise((resolve) => setTimeout(resolve, 500));
+        } catch (killErr) {
+            console.warn("Chromium force-kill warning:", killErr.message);
+        }
+    }
+
+    if (client === targetClient) {
+        client = null;
+    }
+}
+
+function scheduleAutoRetry() {
+    if (isShuttingDown || autoRetryTimer) return;
+    if (consecutiveInitFailures >= MAX_AUTO_RETRIES) {
+        console.error(`WhatsApp init failed ${consecutiveInitFailures} times; waiting for manual /api/reconnect or /api/logout.`);
+        return;
+    }
+
+    const attempt = consecutiveInitFailures + 1;
+    const delayMs = 5000 * Math.pow(2, consecutiveInitFailures);
+    console.log(`Scheduling WhatsApp auto-retry #${attempt} in ${delayMs}ms...`);
+
+    autoRetryTimer = setTimeout(() => {
+        autoRetryTimer = null;
+        if (!isShuttingDown && !isReinitializing) {
+            safeRestartClient({ wipeSession: false });
+        }
+    }, delayMs);
+    autoRetryTimer.unref();
+}
+
+function createWhatsAppClient(gen) {
+    const instance = new Client({
+        authStrategy: new LocalAuth({ ...authConfig }),
+        authTimeoutMs: AUTH_TIMEOUT_MS,
+        userAgent: USER_AGENT,
+        takeoverOnConflict: true,
+        takeoverTimeoutMs: 0,
+        webVersionCache: { type: "none" },
+        puppeteer: buildPuppeteerConfig()
+    });
+
+    // QR CODE EVENT
+    instance.on("qr", async (qr) => {
+        if (gen !== clientGeneration || isShuttingDown) return;
+        try {
+            qrImage = await QRCode.toDataURL(qr);
+            status = "scan_qr";
+            errorMessage = "";
+            consecutiveInitFailures = 0;
+            clearAutoRetryTimer();
+
+            console.log("New QR code generated");
+        } catch (error) {
+            status = "error";
+            errorMessage = error.message;
+
+            console.error("QR Error:", error);
+        }
+    });
+
+    // AUTHENTICATED EVENT
+    instance.on("authenticated", () => {
+        if (gen !== clientGeneration || isShuttingDown) return;
+        status = "authenticated";
+        qrImage = null;
         errorMessage = "";
+        consecutiveInitFailures = 0;
+        clearAutoRetryTimer();
 
-        console.log("New QR code generated");
-    } catch (error) {
+        console.log("WhatsApp authenticated successfully");
+    });
+
+    // READY EVENT
+    instance.on("ready", () => {
+        if (gen !== clientGeneration || isShuttingDown) return;
+        status = "connected";
+        qrImage = null;
+        errorMessage = "";
+        consecutiveInitFailures = 0;
+        clearAutoRetryTimer();
+        connectedPhone = instance.info?.wid?.user || null;
+        connectedName = instance.info?.pushname || null;
+
+        console.log(`WhatsApp is connected! (${connectedPhone || "unknown"})`);
+    });
+
+    // DISCONNECTED EVENT (auto-recover cleanly if user unlinks device from phone)
+    instance.on("disconnected", (reason) => {
+        if (gen !== clientGeneration || isShuttingDown) return;
+        console.log("WhatsApp disconnected:", reason);
+        status = "disconnected";
+        qrImage = null;
+        connectedPhone = null;
+        connectedName = null;
+        verifiedNumberCache.clear();
+
+        if (!isReinitializing) {
+            const wasLoggedOut = String(reason || "").toUpperCase().includes("LOGOUT");
+            consecutiveInitFailures = 0;
+            setTimeout(() => {
+                if (gen === clientGeneration && !isShuttingDown && !isReinitializing) {
+                    safeRestartClient({ wipeSession: wasLoggedOut });
+                }
+            }, 1500).unref();
+        }
+    });
+
+    // AUTH FAILURE (wipe stale session and generate a fresh QR code)
+    instance.on("auth_failure", (message) => {
+        if (gen !== clientGeneration || isShuttingDown) return;
         status = "error";
-        errorMessage = error.message;
+        errorMessage = message;
+        qrImage = null;
+        connectedPhone = null;
+        connectedName = null;
+        verifiedNumberCache.clear();
 
-        console.error("QR Error:", error);
-    }
-});
+        console.log("Authentication failed:", message);
 
-// AUTHENTICATED EVENT
-client.on("authenticated", () => {
-    status = "authenticated";
-    qrImage = null;
+        if (!isReinitializing) {
+            consecutiveInitFailures = 0;
+            setTimeout(() => {
+                if (gen === clientGeneration && !isShuttingDown && !isReinitializing) {
+                    safeRestartClient({ wipeSession: true });
+                }
+            }, 1500).unref();
+        }
+    });
 
-    console.log("WhatsApp authenticated successfully");
-});
+    return instance;
+}
 
-// READY EVENT
-client.on("ready", () => {
-    status = "connected";
-    qrImage = null;
-    errorMessage = "";
-    connectedPhone = client.info?.wid?.user || null;
-    connectedName = client.info?.pushname || null;
-
-    console.log(`WhatsApp is connected! (${connectedPhone || "unknown"})`);
-});
-
-// DISCONNECTED EVENT (auto-recover cleanly if user unlinks device from phone)
-client.on("disconnected", (reason) => {
-    console.log("WhatsApp disconnected:", reason);
-    status = "disconnected";
-    qrImage = null;
-    connectedPhone = null;
-    connectedName = null;
-    verifiedNumberCache.clear();
-
-    if (!isShuttingDown && !isReinitializing) {
-        const wasLoggedOut = String(reason || "").toUpperCase().includes("LOGOUT");
-        setTimeout(() => {
-            if (!isShuttingDown && !isReinitializing) {
-                safeRestartClient({ wipeSession: wasLoggedOut });
-            }
-        }, 1500).unref();
-    }
-});
-
-// AUTH FAILURE (wipe stale session and generate a fresh QR code)
-client.on("auth_failure", (message) => {
-    status = "error";
-    errorMessage = message;
-    qrImage = null;
-    connectedPhone = null;
-    connectedName = null;
-    verifiedNumberCache.clear();
-
-    console.log("Authentication failed:", message);
-
-    if (!isShuttingDown && !isReinitializing) {
-        setTimeout(() => {
-            if (!isShuttingDown && !isReinitializing) {
-                safeRestartClient({ wipeSession: true });
-            }
-        }, 1500).unref();
-    }
-});
-
-// Safe serialized restart helper (prevents overlapping Chromium launches & Code: 21 lock errors)
-let isReinitializing = false;
-
-async function safeRestartClient({ wipeSession = false } = {}) {
+// Safe serialized restart helper (prevents overlapping Chromium launches, zombie browsers & stale client state)
+async function safeRestartClient({ wipeSession = false, logoutFirst = false } = {}) {
     if (isReinitializing || isShuttingDown) return;
     isReinitializing = true;
+    clearAutoRetryTimer();
+
+    const previousStatus = status;
+    const oldClient = client;
+    clientGeneration += 1;
+    const gen = clientGeneration;
+
     status = "initializing";
     qrImage = null;
     errorMessage = "";
@@ -266,12 +369,15 @@ async function safeRestartClient({ wipeSession = false } = {}) {
     connectedName = null;
     verifiedNumberCache.clear();
 
+    let newClient = null;
     try {
-        try {
-            await client.destroy();
-        } catch (destroyErr) {
-            console.warn("Client destroy warning:", destroyErr.message);
+        if (logoutFirst && oldClient && (previousStatus === "connected" || previousStatus === "authenticated")) {
+            await withTimeout(oldClient.logout(), 8000, "WhatsApp logout").catch((err) => {
+                console.warn("Logout warning (proceeding with local wipe):", err.message);
+            });
         }
+
+        await destroyClientSafe(oldClient);
 
         // Wait briefly for Chromium process handles to release before cleaning locks
         await new Promise((resolve) => setTimeout(resolve, 1000));
@@ -281,11 +387,24 @@ async function safeRestartClient({ wipeSession = false } = {}) {
         }
         clearChromiumLocks();
 
-        await client.initialize();
+        if (isShuttingDown || gen !== clientGeneration) return;
+
+        newClient = createWhatsAppClient(gen);
+        client = newClient;
+
+        await newClient.initialize();
     } catch (error) {
-        status = "error";
-        errorMessage = error.message;
-        console.error("WhatsApp Restart Error:", error);
+        // Ensure a failed initialize() never leaves an orphaned Chromium browser holding profile locks
+        await destroyClientSafe(newClient);
+        clearChromiumLocks();
+
+        if (gen === clientGeneration && !isShuttingDown) {
+            status = "error";
+            errorMessage = error?.message || String(error);
+            consecutiveInitFailures += 1;
+            console.error("WhatsApp Restart Error:", error);
+            scheduleAutoRetry();
+        }
     } finally {
         isReinitializing = false;
     }
@@ -334,11 +453,12 @@ app.post("/api/reconnect", requireApiKey, (req, res) => {
         message: "Clearing locks and re-initializing WhatsApp session..."
     });
 
+    consecutiveInitFailures = 0;
     safeRestartClient({ wipeSession: false });
 });
 
 // LOGOUT / SWITCH NUMBER API (logs out current WhatsApp number and generates a fresh QR code)
-app.post("/api/logout", requireApiKey, async (req, res) => {
+app.post("/api/logout", requireApiKey, (req, res) => {
     if (isReinitializing) {
         return res.status(202).json({
             success: true,
@@ -353,22 +473,9 @@ app.post("/api/logout", requireApiKey, async (req, res) => {
         message: "Logging out current WhatsApp session and generating a new QR code..."
     });
 
-    try {
-        if (status === "connected" || status === "authenticated") {
-            await withTimeout(client.logout(), 8000, "WhatsApp logout").catch((err) => {
-                console.warn("Logout warning (proceeding with local wipe):", err.message);
-            });
-        }
-    } catch (err) {
-        console.warn("Logout outer warning:", err.message);
-    }
-
-    safeRestartClient({ wipeSession: true });
+    consecutiveInitFailures = 0;
+    safeRestartClient({ wipeSession: true, logoutFirst: true });
 });
-
-// Cache verified WhatsApp WIDs to speed up repeated sends and avoid slow lookup round-trips
-const verifiedNumberCache = new Map();
-const MAX_NUMBER_CACHE = 2000;
 
 function withTimeout(promise, ms, label) {
     let timer;
@@ -388,7 +495,8 @@ function withTimeout(promise, ms, label) {
 app.post("/api/send", requireApiKey, async (req, res) => {
     const startedAt = Date.now();
     try {
-        if (status !== "connected") {
+        const activeClient = client;
+        if (status !== "connected" || !activeClient) {
             return res.status(503).json({
                 success: false,
                 message: "WhatsApp is not connected!"
@@ -424,7 +532,7 @@ app.post("/api/send", requireApiKey, async (req, res) => {
         if (!chatId) {
             try {
                 const numberId = await withTimeout(
-                    client.getNumberId(phone),
+                    activeClient.getNumberId(phone),
                     10000,
                     "WhatsApp number lookup"
                 );
@@ -456,7 +564,7 @@ app.post("/api/send", requireApiKey, async (req, res) => {
         // Send direct message with sendSeen: false (avoids slow/hanging sendSeen call in WhatsApp Web)
         const sendStart = Date.now();
         const result = await withTimeout(
-            client.sendMessage(chatId, message, { sendSeen: false }),
+            activeClient.sendMessage(chatId, message, { sendSeen: false }),
             40000,
             "WhatsApp message delivery"
         );
@@ -472,9 +580,30 @@ app.post("/api/send", requireApiKey, async (req, res) => {
     } catch (error) {
         console.error(`Send Error (${Date.now() - startedAt}ms):`, error);
 
+        const errMsg = String(error?.message || "");
+        const isDeadSession =
+            /Session closed|Target closed|Protocol error|Execution context was destroyed|detached Frame|Connection closed/i.test(
+                errMsg
+            );
+
+        if (isDeadSession && !isReinitializing && !isShuttingDown) {
+            status = "disconnected";
+            errorMessage = errMsg;
+            qrImage = null;
+            connectedPhone = null;
+            connectedName = null;
+            verifiedNumberCache.clear();
+            consecutiveInitFailures = 0;
+            setTimeout(() => {
+                if (!isShuttingDown && !isReinitializing) {
+                    safeRestartClient({ wipeSession: false });
+                }
+            }, 500).unref();
+        }
+
         return res.status(error.isTimeout ? 504 : 500).json({
             success: false,
-            message: error.message
+            message: errMsg || "Failed to send message"
         });
     }
 });
@@ -489,28 +618,18 @@ const server = app.listen(PORT, HOST, () => {
 });
 
 // START WHATSAPP CLIENT (always clear stale Chromium lock files left by previous containers first)
-clearChromiumLocks();
-client.initialize().catch((error) => {
-    status = "error";
-    errorMessage = error.message;
+safeRestartClient({ wipeSession: false });
 
-    console.error("WhatsApp Startup Error:", error);
-});
-
-// Handle graceful shutdown (SIGINT for local dev, SIGTERM for Render)
-let isShuttingDown = false;
-
+// Handle graceful shutdown (SIGINT for local dev, SIGTERM for Render/Railway)
 async function shutdown(signal) {
     if (isShuttingDown) return;
     isShuttingDown = true;
+    clientGeneration += 1;
+    clearAutoRetryTimer();
 
     console.log(`Received ${signal}. Closing WhatsApp session...`);
 
-    try {
-        await client.destroy();
-    } catch (error) {
-        console.error("Error destroying WhatsApp client:", error);
-    }
+    await destroyClientSafe(client);
 
     server.close(() => {
         process.exit(0);
