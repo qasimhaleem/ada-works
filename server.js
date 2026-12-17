@@ -609,11 +609,18 @@ app.post("/api/send", requireApiKey, async (req, res) => {
 });
 
 // START SERVER
+const wwebClientFile = path.join(__dirname, "node_modules", "whatsapp-web.js", "src", "Client.js");
+const wwebPatchStatus = fs.existsSync(wwebClientFile) &&
+    fs.readFileSync(wwebClientFile, "utf8").includes("patched-login-route-")
+    ? "active"
+    : "NOT APPLIED";
+
 const server = app.listen(PORT, HOST, () => {
     console.log("--------------------------------");
     console.log("WhatsApp Backend Started");
     console.log(`Listening on: http://${HOST}:${PORT}`);
     console.log(`Browser path: ${executablePath || "Puppeteer default"}`);
+    console.log(`wwebjs /login/ patch: ${wwebPatchStatus}`);
     console.log("--------------------------------");
 });
 

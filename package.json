@@ -8,7 +8,8 @@
   },
   "scripts": {
     "test": "echo \"Error: no test specified\" && exit 1",
-    "start": "node server.js"
+    "start": "node server.js",
+    "postinstall": "node -e \"if (require('fs').existsSync('scripts/patch-wwebjs.js')) require('./scripts/patch-wwebjs.js')\""
   },
   "keywords": [],
   "author": "",

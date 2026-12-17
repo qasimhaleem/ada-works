@@ -21,8 +21,9 @@ WORKDIR /app
 COPY package.json package-lock.json ./
 RUN npm ci --omit=dev
 
-# Copy application files
+# Copy application files and apply whatsapp-web.js /login/ route patch
 COPY . .
+RUN node scripts/patch-wwebjs.js
 
 # Render injects the PORT environment variable at runtime (defaults to 10000)
 EXPOSE 10000
