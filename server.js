@@ -96,16 +96,20 @@ let qrImage = null;
 let errorMessage = "";
 let connectedPhone = null;
 let connectedName = null;
+let connectedAt = null;
+let lastSocketState = null;
 let client = null;
 let clientGeneration = 0;
 let isReinitializing = false;
 let isShuttingDown = false;
 let autoRetryTimer = null;
 let consecutiveInitFailures = 0;
+let consecutiveSendTimeouts = 0;
 
 const MAX_AUTO_RETRIES = 3;
 const AUTH_TIMEOUT_MS = Number(process.env.WHATSAPP_AUTH_TIMEOUT_MS) || 120000;
-const CHROMIUM_MAX_OLD_SPACE_SIZE = Number(process.env.CHROMIUM_MAX_OLD_SPACE_SIZE) || 384;
+const CHROMIUM_MAX_OLD_SPACE_SIZE = Number(process.env.CHROMIUM_MAX_OLD_SPACE_SIZE) || 512;
+const SKIP_NUMBER_LOOKUP = String(process.env.SKIP_NUMBER_LOOKUP || "").toLowerCase() === "true";
 const USER_AGENT =
     process.env.WHATSAPP_USER_AGENT ||
     (process.platform === "win32"
@@ -115,6 +119,30 @@ const USER_AGENT =
 // Cache verified WhatsApp WIDs to speed up repeated sends and avoid slow lookup round-trips
 const verifiedNumberCache = new Map();
 const MAX_NUMBER_CACHE = 2000;
+
+// Serialized FIFO queue for Puppeteer sends so concurrent HTTP calls never collide in Chromium
+let sendQueueTail = Promise.resolve();
+let sendQueueDepth = 0;
+const MAX_SEND_QUEUE_DEPTH = 200;
+
+function enqueueSend(taskFn) {
+    if (sendQueueDepth >= MAX_SEND_QUEUE_DEPTH) {
+        return Promise.reject(
+            Object.assign(new Error("WhatsApp send queue is full. Please retry shortly."), { statusCode: 503 })
+        );
+    }
+    sendQueueDepth += 1;
+    const run = sendQueueTail.then(taskFn, taskFn);
+    sendQueueTail = run.then(
+        () => {
+            sendQueueDepth = Math.max(0, sendQueueDepth - 1);
+        },
+        () => {
+            sendQueueDepth = Math.max(0, sendQueueDepth - 1);
+        }
+    );
+    return run;
+}
 
 // LocalAuth config (supports optional Render/Railway Persistent Volume via AUTH_DATA_PATH)
 const clientId = process.env.WHATSAPP_CLIENT_ID || "my-personal-whatsapp";
@@ -173,7 +201,6 @@ function buildPuppeteerConfig() {
             "--disable-dev-shm-usage",
             "--disable-accelerated-2d-canvas",
             "--no-first-run",
-            "--no-zygote",
             "--disable-gpu",
             "--disable-software-rasterizer",
             "--disable-extensions",
@@ -182,7 +209,12 @@ function buildPuppeteerConfig() {
             "--disable-translate",
             "--mute-audio",
             "--no-default-browser-check",
-            "--disable-features=TranslateUI",
+            "--disable-background-timer-throttling",
+            "--disable-backgrounding-occluded-windows",
+            "--disable-renderer-backgrounding",
+            "--disable-ipc-flooding-protection",
+            "--disable-site-isolation-trials",
+            "--disable-features=TranslateUI,IsolateOrigins,site-per-process",
             `--js-flags=--max-old-space-size=${CHROMIUM_MAX_OLD_SPACE_SIZE}`
         ]
     };
@@ -291,6 +323,24 @@ function createWhatsAppClient(gen) {
         console.log("WhatsApp authenticated successfully");
     });
 
+    // LOADING SCREEN EVENT (tracks initial WhatsApp sync progress)
+    let lastLoggedLoadingPct = -1;
+    instance.on("loading_screen", (percent, message) => {
+        if (gen !== clientGeneration || isShuttingDown) return;
+        const pct = Number(percent);
+        if (Number.isFinite(pct) && (pct === 0 || pct === 100 || pct - lastLoggedLoadingPct >= 25)) {
+            lastLoggedLoadingPct = pct;
+            console.log(`WhatsApp loading: ${pct}% (${message || "syncing"})`);
+        }
+    });
+
+    // STATE CHANGE EVENT
+    instance.on("change_state", (state) => {
+        if (gen !== clientGeneration || isShuttingDown) return;
+        lastSocketState = state;
+        console.log(`WhatsApp socket state changed: ${state}`);
+    });
+
     // READY EVENT
     instance.on("ready", () => {
         if (gen !== clientGeneration || isShuttingDown) return;
@@ -298,9 +348,12 @@ function createWhatsAppClient(gen) {
         qrImage = null;
         errorMessage = "";
         consecutiveInitFailures = 0;
+        consecutiveSendTimeouts = 0;
         clearAutoRetryTimer();
         connectedPhone = instance.info?.wid?.user || null;
         connectedName = instance.info?.pushname || null;
+        connectedAt = Date.now();
+        lastSocketState = "CONNECTED";
 
         console.log(`WhatsApp is connected! (${connectedPhone || "unknown"})`);
     });
@@ -367,6 +420,9 @@ async function safeRestartClient({ wipeSession = false, logoutFirst = false } = 
     errorMessage = "";
     connectedPhone = null;
     connectedName = null;
+    connectedAt = null;
+    lastSocketState = null;
+    consecutiveSendTimeouts = 0;
     verifiedNumberCache.clear();
 
     let newClient = null;
@@ -414,7 +470,9 @@ async function safeRestartClient({ wipeSession = false, logoutFirst = false } = 
 app.get("/health", (req, res) => {
     res.status(200).json({
         ok: true,
-        whatsappStatus: status
+        whatsappStatus: status,
+        socketState: lastSocketState,
+        queueDepth: sendQueueDepth
     });
 });
 
@@ -425,7 +483,8 @@ app.get("/api/status", requireApiKey, (req, res) => {
         qr: qrImage,
         error: errorMessage,
         connectedPhone,
-        connectedName
+        connectedName,
+        socketState: lastSocketState
     });
 });
 
@@ -491,107 +550,367 @@ function withTimeout(promise, ms, label) {
     ]).finally(() => clearTimeout(timer));
 }
 
+async function probeClientHealth(targetClient, phoneToCheck = null, timeoutMs = 4000) {
+    if (!targetClient?.pupPage) {
+        return { ok: false, reason: "no_page" };
+    }
+    try {
+        return await withTimeout(
+            targetClient.pupPage.evaluate((phone) => {
+                const safeReq = (m) => {
+                    try {
+                        return window.require?.(m);
+                    } catch {
+                        return null;
+                    }
+                };
+                const sock = safeReq("WAWebSocketModel")?.Socket;
+                const collections = safeReq("WAWebCollections");
+                const chatColl = collections?.Chat;
+                let localChatId = null;
+                if (phone && chatColl) {
+                    try {
+                        const widFactory = safeReq("WAWebWidFactory");
+                        const wid = widFactory?.createWid?.(`${phone}@c.us`);
+                        const existing = wid ? chatColl.get(wid) : null;
+                        if (existing?.id?._serialized) {
+                            localChatId = existing.id._serialized;
+                        }
+                    } catch {
+                        // ignore local lookup errors
+                    }
+                }
+                const mem = performance?.memory;
+                return {
+                    ok: true,
+                    url: window.location.href,
+                    wwebVersion: window.Debug?.VERSION || null,
+                    socketState: sock?.state || null,
+                    hasSynced: Boolean(sock?.hasSynced),
+                    hasWWebJS: typeof window.WWebJS !== "undefined",
+                    chatCount: typeof chatColl?.length === "number" ? chatColl.length : null,
+                    localChatId,
+                    lastSendStage: window.__wwjsSendStage || null,
+                    heapMB: mem ? Math.round(mem.usedJSHeapSize / 1048576) : null
+                };
+            }, phoneToCheck),
+            timeoutMs,
+            "WhatsApp browser health probe"
+        );
+    } catch (err) {
+        return { ok: false, isTimeout: Boolean(err.isTimeout), reason: err?.message || String(err) };
+    }
+}
+
+function cacheVerifiedNumber(phone, chatId) {
+    if (verifiedNumberCache.size >= MAX_NUMBER_CACHE) {
+        const firstKey = verifiedNumberCache.keys().next().value;
+        if (firstKey) verifiedNumberCache.delete(firstKey);
+    }
+    verifiedNumberCache.set(phone, chatId);
+}
+
 // SEND MESSAGE API (accepts either { phone, message } or { to, message })
 app.post("/api/send", requireApiKey, async (req, res) => {
-    const startedAt = Date.now();
+    const body = req.body || {};
+    let phone = body.phone !== undefined ? body.phone : body.to;
+    let message = body.message;
+
+    phone = String(phone || "").replace(/\D/g, "");
+    message = String(message || "").trim();
+
+    // Validate phone & message BEFORE entering the send queue
+    if (!/^\d{7,15}$/.test(phone)) {
+        return res.status(400).json({
+            success: false,
+            message: "Enter a valid number with country code!"
+        });
+    }
+
+    if (!message || message.length > 4096) {
+        return res.status(400).json({
+            success: false,
+            message: "Message must contain 1 to 4096 characters."
+        });
+    }
+
+    if (status !== "connected" || !client) {
+        return res.status(503).json({
+            success: false,
+            message: "WhatsApp is not connected!"
+        });
+    }
+
+    const queuedAt = Date.now();
     try {
-        const activeClient = client;
-        if (status !== "connected" || !activeClient) {
-            return res.status(503).json({
-                success: false,
-                message: "WhatsApp is not connected!"
-            });
-        }
+        const outcome = await enqueueSend(async () => {
+            const startedAt = Date.now();
+            const activeClient = client;
+            if (status !== "connected" || !activeClient?.pupPage) {
+                return {
+                    httpStatus: 503,
+                    payload: { success: false, message: "WhatsApp is not connected!" }
+                };
+            }
 
-        const body = req.body || {};
-        let phone = body.phone !== undefined ? body.phone : body.to;
-        let message = body.message;
+            const cachedChatId = verifiedNumberCache.get(phone) || null;
 
-        phone = String(phone || "").replace(/\D/g, "");
-        message = String(message || "").trim();
+            // Single-roundtrip fast path: health check + local Chat lookup + immediate send if chat is local/cached
+            const fastResult = await withTimeout(
+                activeClient.pupPage.evaluate(
+                    async (rawPhone, knownChatId, text) => {
+                        const safeReq = (m) => {
+                            try {
+                                return window.require?.(m);
+                            } catch {
+                                return null;
+                            }
+                        };
+                        const sock = safeReq("WAWebSocketModel")?.Socket;
+                        const socketState = sock?.state || null;
+                        const collections = safeReq("WAWebCollections");
+                        const chatColl = collections?.Chat;
+                        const mem = performance?.memory;
+                        const meta = {
+                            url: window.location.href,
+                            socketState,
+                            hasSynced: Boolean(sock?.hasSynced),
+                            hasWWebJS: typeof window.WWebJS !== "undefined",
+                            chatCount: typeof chatColl?.length === "number" ? chatColl.length : null,
+                            heapMB: mem ? Math.round(mem.usedJSHeapSize / 1048576) : null
+                        };
 
-        // Validate phone
-        if (!/^\d{7,15}$/.test(phone)) {
-            return res.status(400).json({
-                success: false,
-                message: "Enter a valid number with country code!"
-            });
-        }
+                        if (!meta.hasWWebJS) {
+                            return { mode: "not_ready", meta };
+                        }
 
-        // Validate message
-        if (!message || message.length > 4096) {
-            return res.status(400).json({
-                success: false,
-                message: "Message must contain 1 to 4096 characters."
-            });
-        }
+                        if (socketState === "CONFLICT") {
+                            try {
+                                sock?.takeover?.();
+                            } catch {
+                                // ignore takeover error
+                            }
+                        }
 
-        // Resolve WhatsApp chat ID (use cache first; fallback to @c.us if lookup is slow during initial sync)
-        let chatId = verifiedNumberCache.get(phone);
-        const lookupStart = Date.now();
-        if (!chatId) {
-            try {
-                const numberId = await withTimeout(
-                    activeClient.getNumberId(phone),
-                    10000,
-                    "WhatsApp number lookup"
+                        // Check local Chat store before any slow network lookup
+                        const widFactory = safeReq("WAWebWidFactory");
+                        let chat = null;
+                        let resolvedChatId = knownChatId;
+
+                        if (knownChatId && chatColl && widFactory) {
+                            try {
+                                chat = chatColl.get(widFactory.createWid(knownChatId)) || null;
+                            } catch {
+                                chat = null;
+                            }
+                        }
+                        if (!chat && chatColl && widFactory) {
+                            try {
+                                const candidateId = `${rawPhone}@c.us`;
+                                const localChat = chatColl.get(widFactory.createWid(candidateId));
+                                if (localChat) {
+                                    chat = localChat;
+                                    resolvedChatId = localChat.id?._serialized || candidateId;
+                                }
+                            } catch {
+                                // ignore local lookup errors
+                            }
+                        }
+
+                        // If chat isn't local AND wasn't cached, let Node run optional getNumberId first
+                        if (!chat && !knownChatId) {
+                            return { mode: "needs_lookup", meta };
+                        }
+
+                        window.__wwjsSendStage = "getChat";
+                        if (!chat) {
+                            chat = await window.WWebJS.getChat(resolvedChatId, { getAsModel: false });
+                        }
+                        if (!chat) {
+                            window.__wwjsSendStage = "noChat";
+                            return {
+                                mode: "error",
+                                httpStatus: 404,
+                                reason: "Unable to open WhatsApp chat for this number.",
+                                meta
+                            };
+                        }
+
+                        window.__wwjsSendStage = "sendMessage";
+                        const msg = await window.WWebJS.sendMessage(chat, text, {
+                            linkPreview: undefined,
+                            parseVCards: false,
+                            mentionedJidList: [],
+                            ignoreQuoteErrors: true,
+                            waitUntilMsgSent: false
+                        });
+                        window.__wwjsSendStage = "done";
+                        return {
+                            mode: "sent",
+                            chatId: resolvedChatId || chat.id?._serialized || `${rawPhone}@c.us`,
+                            messageId: msg?.id?._serialized || msg?.id?.id || null,
+                            meta
+                        };
+                    },
+                    phone,
+                    cachedChatId,
+                    message
+                ),
+                40000,
+                "WhatsApp message delivery"
+            );
+
+            if (fastResult?.meta?.socketState) {
+                lastSocketState = fastResult.meta.socketState;
+            }
+
+            if (fastResult?.mode === "sent") {
+                consecutiveSendTimeouts = 0;
+                cacheVerifiedNumber(phone, fastResult.chatId);
+                const queueMs = startedAt - queuedAt;
+                const totalMs = Date.now() - startedAt;
+                console.log(
+                    `Message sent (fast): ${phone} (queue=${queueMs}ms, send=${totalMs}ms, socket=${fastResult.meta?.socketState}, chats=${fastResult.meta?.chatCount})`
                 );
+                return {
+                    httpStatus: 200,
+                    payload: {
+                        success: true,
+                        message: "Message sent successfully!",
+                        messageId: fastResult.messageId
+                    }
+                };
+            }
 
-                if (!numberId) {
-                    return res.status(404).json({
-                        success: false,
-                        message: "This number is not registered on WhatsApp."
-                    });
-                }
+            if (fastResult?.mode === "not_ready") {
+                throw Object.assign(new Error("WhatsApp Web store is not initialized yet."), { forceRestart: true });
+            }
 
-                chatId = numberId._serialized;
-                if (verifiedNumberCache.size >= MAX_NUMBER_CACHE) {
-                    const firstKey = verifiedNumberCache.keys().next().value;
-                    if (firstKey) verifiedNumberCache.delete(firstKey);
-                }
-                verifiedNumberCache.set(phone, chatId);
-            } catch (lookupErr) {
-                if (lookupErr.isTimeout) {
-                    console.warn(`[send] getNumberId timed out for ${phone}, falling back to ${phone}@c.us`);
-                    chatId = `${phone}@c.us`;
-                } else {
-                    throw lookupErr;
+            if (fastResult?.mode === "error") {
+                return {
+                    httpStatus: fastResult.httpStatus || 400,
+                    payload: { success: false, message: fastResult.reason || "Failed to resolve WhatsApp chat." }
+                };
+            }
+
+            // Cold-number path: resolve via getNumberId (with fast 6s timeout & @c.us fallback) then send
+            const lookupStart = Date.now();
+            let chatId = `${phone}@c.us`;
+            if (!SKIP_NUMBER_LOOKUP) {
+                try {
+                    const numberId = await withTimeout(
+                        activeClient.getNumberId(phone),
+                        6000,
+                        "WhatsApp number lookup"
+                    );
+                    if (!numberId) {
+                        return {
+                            httpStatus: 404,
+                            payload: { success: false, message: "This number is not registered on WhatsApp." }
+                        };
+                    }
+                    chatId = numberId._serialized;
+                } catch (lookupErr) {
+                    if (lookupErr.isTimeout) {
+                        console.warn(
+                            `[send] getNumberId timed out for ${phone} (socket=${fastResult?.meta?.socketState}, chats=${fastResult?.meta?.chatCount}, heap=${fastResult?.meta?.heapMB}MB), falling back to ${phone}@c.us`
+                        );
+                    } else {
+                        throw lookupErr;
+                    }
                 }
             }
-        }
-        const lookupMs = Date.now() - lookupStart;
+            const lookupMs = Date.now() - lookupStart;
 
-        // Send direct message with sendSeen: false (avoids slow/hanging sendSeen call in WhatsApp Web)
-        const sendStart = Date.now();
-        const result = await withTimeout(
-            activeClient.sendMessage(chatId, message, { sendSeen: false }),
-            40000,
-            "WhatsApp message delivery"
-        );
-        const sendMs = Date.now() - sendStart;
+            const sendStart = Date.now();
+            const coldSent = await withTimeout(
+                activeClient.pupPage.evaluate(
+                    async (targetChatId, text) => {
+                        window.__wwjsSendStage = "getChat";
+                        const chat = await window.WWebJS.getChat(targetChatId, { getAsModel: false });
+                        if (!chat) {
+                            window.__wwjsSendStage = "noChat";
+                            return { ok: false, reason: "Unable to open WhatsApp chat for this number." };
+                        }
+                        window.__wwjsSendStage = "sendMessage";
+                        const msg = await window.WWebJS.sendMessage(chat, text, {
+                            linkPreview: undefined,
+                            parseVCards: false,
+                            mentionedJidList: [],
+                            ignoreQuoteErrors: true,
+                            waitUntilMsgSent: false
+                        });
+                        window.__wwjsSendStage = "done";
+                        return {
+                            ok: true,
+                            messageId: msg?.id?._serialized || msg?.id?.id || null
+                        };
+                    },
+                    chatId,
+                    message
+                ),
+                40000,
+                "WhatsApp message delivery"
+            );
+            const sendMs = Date.now() - sendStart;
 
-        console.log(`Message sent: ${phone} (lookup=${lookupMs}ms, send=${sendMs}ms, total=${Date.now() - startedAt}ms)`);
+            if (!coldSent?.ok) {
+                return {
+                    httpStatus: 404,
+                    payload: { success: false, message: coldSent?.reason || "Failed to resolve WhatsApp chat." }
+                };
+            }
 
-        return res.json({
-            success: true,
-            message: "Message sent successfully!",
-            messageId: result?.id?._serialized || null
+            consecutiveSendTimeouts = 0;
+            cacheVerifiedNumber(phone, chatId);
+            console.log(
+                `Message sent (cold): ${phone} (queue=${startedAt - queuedAt}ms, lookup=${lookupMs}ms, send=${sendMs}ms, total=${Date.now() - startedAt}ms, socket=${fastResult?.meta?.socketState})`
+            );
+
+            return {
+                httpStatus: 200,
+                payload: {
+                    success: true,
+                    message: "Message sent successfully!",
+                    messageId: coldSent.messageId
+                }
+            };
         });
+
+        return res.status(outcome.httpStatus).json(outcome.payload);
     } catch (error) {
-        console.error(`Send Error (${Date.now() - startedAt}ms):`, error);
+        console.error(`Send Error (${Date.now() - queuedAt}ms):`, error);
+
+        const activeClient = client;
+        let diag = null;
+        if (error.isTimeout && activeClient) {
+            consecutiveSendTimeouts += 1;
+            diag = await probeClientHealth(activeClient, null, 3000);
+            console.error(
+                `[send-timeout-diag] count=${consecutiveSendTimeouts} connectedForMs=${connectedAt ? Date.now() - connectedAt : -1}`,
+                diag
+            );
+        }
 
         const errMsg = String(error?.message || "");
         const isDeadSession =
+            Boolean(error.forceRestart) ||
             /Session closed|Target closed|Protocol error|Execution context was destroyed|detached Frame|Connection closed/i.test(
                 errMsg
-            );
+            ) ||
+            (error.isTimeout && diag && !diag.ok) ||
+            (consecutiveSendTimeouts >= 2 && diag?.socketState && diag.socketState !== "CONNECTED");
 
         if (isDeadSession && !isReinitializing && !isShuttingDown) {
+            console.warn("[send] Unhealthy WhatsApp session detected; scheduling automatic reconnect...");
             status = "disconnected";
             errorMessage = errMsg;
             qrImage = null;
             connectedPhone = null;
             connectedName = null;
+            connectedAt = null;
+            lastSocketState = null;
+            consecutiveSendTimeouts = 0;
             verifiedNumberCache.clear();
             consecutiveInitFailures = 0;
             setTimeout(() => {
@@ -601,7 +920,7 @@ app.post("/api/send", requireApiKey, async (req, res) => {
             }, 500).unref();
         }
 
-        return res.status(error.isTimeout ? 504 : 500).json({
+        return res.status(error.statusCode || (error.isTimeout ? 504 : 500)).json({
             success: false,
             message: errMsg || "Failed to send message"
         });
@@ -615,17 +934,7 @@ const wwebPatchStatus = fs.existsSync(wwebClientFile) &&
     ? "active"
     : "NOT APPLIED";
 
-const server = app.listen(PORT, HOST, () => {
-    console.log("--------------------------------");
-    console.log("WhatsApp Backend Started");
-    console.log(`Listening on: http://${HOST}:${PORT}`);
-    console.log(`Browser path: ${executablePath || "Puppeteer default"}`);
-    console.log(`wwebjs /login/ patch: ${wwebPatchStatus}`);
-    console.log("--------------------------------");
-});
-
-// START WHATSAPP CLIENT (always clear stale Chromium lock files left by previous containers first)
-safeRestartClient({ wipeSession: false });
+let server = null;
 
 // Handle graceful shutdown (SIGINT for local dev, SIGTERM for Render/Railway)
 async function shutdown(signal) {
@@ -638,13 +947,44 @@ async function shutdown(signal) {
 
     await destroyClientSafe(client);
 
-    server.close(() => {
+    if (server) {
+        server.close(() => {
+            process.exit(0);
+        });
+    } else {
         process.exit(0);
-    });
+    }
 
     // Force exit if server close hangs
     setTimeout(() => process.exit(0), 5000).unref();
 }
 
-process.on("SIGINT", () => shutdown("SIGINT"));
-process.on("SIGTERM", () => shutdown("SIGTERM"));
+if (require.main === module) {
+    server = app.listen(PORT, HOST, () => {
+        console.log("--------------------------------");
+        console.log("WhatsApp Backend Started");
+        console.log(`Listening on: http://${HOST}:${PORT}`);
+        console.log(`Browser path: ${executablePath || "Puppeteer default"}`);
+        console.log(`wwebjs /login/ patch: ${wwebPatchStatus}`);
+        console.log("--------------------------------");
+    });
+
+    // Keep TCP connections warm behind Railway/Render proxies for rapid consecutive sends
+    server.keepAliveTimeout = 65000;
+    server.headersTimeout = 66000;
+
+    // START WHATSAPP CLIENT (always clear stale Chromium lock files left by previous containers first)
+    safeRestartClient({ wipeSession: false });
+
+    process.on("SIGINT", () => shutdown("SIGINT"));
+    process.on("SIGTERM", () => shutdown("SIGTERM"));
+}
+
+module.exports = {
+    app,
+    enqueueSend,
+    safeEqual,
+    withTimeout,
+    buildPuppeteerConfig,
+    wwebPatchStatus
+};
