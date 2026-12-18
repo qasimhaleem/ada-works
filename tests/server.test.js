@@ -130,6 +130,40 @@ test("HTTP endpoints enforce API key, return health/status, and validate /api/se
             body: JSON.stringify({ phone: "923001234567", message: "Hello!" })
         });
         assert.equal(notReady.status, 503);
+
+        // /api/send rejects invalid media attachment (missing data/mimetype)
+        const badMedia = await fetch(`${baseUrl}/api/send`, {
+            method: "POST",
+            headers: {
+                "Content-Type": "application/json",
+                Authorization: "Bearer test-secret-key-123"
+            },
+            body: JSON.stringify({
+                phone: "923001234567",
+                message: "",
+                media: { filename: "fee.pdf" }
+            })
+        });
+        assert.equal(badMedia.status, 400);
+
+        // /api/send accepts PDF media with empty text message (reaches 503 connection guard)
+        const pdfMediaNotReady = await fetch(`${baseUrl}/api/send`, {
+            method: "POST",
+            headers: {
+                "Content-Type": "application/json",
+                Authorization: "Bearer test-secret-key-123"
+            },
+            body: JSON.stringify({
+                phone: "923001234567",
+                message: "",
+                media: {
+                    data: Buffer.from("%PDF-1.4\n").toString("base64"),
+                    mimetype: "application/pdf",
+                    filename: "Fee-Reminder-MMSC-101.pdf"
+                }
+            })
+        });
+        assert.equal(pdfMediaNotReady.status, 503);
     } finally {
         await new Promise((resolve) => srv.close(resolve));
     }

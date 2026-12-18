@@ -37,8 +37,8 @@ app.use((req, res, next) => {
     next();
 });
 
-// Middleware
-app.use(express.json({ limit: "20kb" }));
+// Middleware (10mb limit supports base64 PDF document attachments alongside JSON payloads)
+app.use(express.json({ limit: "10mb" }));
 app.use(express.static("public"));
 
 // Optional API key guard for /api/* routes (set API_KEY on Railway/Render for secure backend-to-backend access)
@@ -610,16 +610,19 @@ function cacheVerifiedNumber(phone, chatId) {
     verifiedNumberCache.set(phone, chatId);
 }
 
-// SEND MESSAGE API (accepts either { phone, message } or { to, message })
+// SEND MESSAGE API (accepts { phone/to, message } and optional { media: { data, mimetype, filename } })
+const MAX_MEDIA_BASE64_LENGTH = 8 * 1024 * 1024; // ~6MB raw binary document
+
 app.post("/api/send", requireApiKey, async (req, res) => {
     const body = req.body || {};
     let phone = body.phone !== undefined ? body.phone : body.to;
     let message = body.message;
+    const rawMedia = body.media || null;
 
     phone = String(phone || "").replace(/\D/g, "");
     message = String(message || "").trim();
 
-    // Validate phone & message BEFORE entering the send queue
+    // Validate phone BEFORE entering the send queue
     if (!/^\d{7,15}$/.test(phone)) {
         return res.status(400).json({
             success: false,
@@ -627,7 +630,39 @@ app.post("/api/send", requireApiKey, async (req, res) => {
         });
     }
 
-    if (!message || message.length > 4096) {
+    // Validate optional media attachment (e.g., PDF fee reminder document)
+    let mediaPayload = null;
+    if (rawMedia !== null && rawMedia !== undefined) {
+        if (typeof rawMedia !== "object" || Array.isArray(rawMedia)) {
+            return res.status(400).json({
+                success: false,
+                message: "Invalid media attachment payload."
+            });
+        }
+        const mediaData = String(rawMedia.data || "").trim();
+        const mimetype = String(rawMedia.mimetype || "").trim();
+        const filename = String(rawMedia.filename || "document.pdf").trim() || "document.pdf";
+
+        if (!mediaData || !mimetype) {
+            return res.status(400).json({
+                success: false,
+                message: "Media attachment requires non-empty base64 data and mimetype."
+            });
+        }
+        if (mediaData.length > MAX_MEDIA_BASE64_LENGTH) {
+            return res.status(413).json({
+                success: false,
+                message: "Media attachment exceeds maximum allowed size."
+            });
+        }
+        if (message.length > 4096) {
+            return res.status(400).json({
+                success: false,
+                message: "Caption must not exceed 4096 characters."
+            });
+        }
+        mediaPayload = { data: mediaData, mimetype, filename };
+    } else if (!message || message.length > 4096) {
         return res.status(400).json({
             success: false,
             message: "Message must contain 1 to 4096 characters."
@@ -641,6 +676,7 @@ app.post("/api/send", requireApiKey, async (req, res) => {
         });
     }
 
+    const sendTimeoutMs = mediaPayload ? 50000 : 40000;
     const queuedAt = Date.now();
     try {
         const outcome = await enqueueSend(async () => {
@@ -658,7 +694,7 @@ app.post("/api/send", requireApiKey, async (req, res) => {
             // Single-roundtrip fast path: health check + local Chat lookup + immediate send if chat is local/cached
             const fastResult = await withTimeout(
                 activeClient.pupPage.evaluate(
-                    async (rawPhone, knownChatId, text) => {
+                    async (rawPhone, knownChatId, text, mediaObj) => {
                         const safeReq = (m) => {
                             try {
                                 return window.require?.(m);
@@ -736,14 +772,23 @@ app.post("/api/send", requireApiKey, async (req, res) => {
                             };
                         }
 
-                        window.__wwjsSendStage = "sendMessage";
-                        const msg = await window.WWebJS.sendMessage(chat, text, {
+                        window.__wwjsSendStage = mediaObj ? "sendMedia" : "sendMessage";
+                        const sendOpts = {
                             linkPreview: undefined,
                             parseVCards: false,
                             mentionedJidList: [],
                             ignoreQuoteErrors: true,
                             waitUntilMsgSent: false
-                        });
+                        };
+                        if (mediaObj) {
+                            sendOpts.media = mediaObj;
+                            sendOpts.sendMediaAsDocument = true;
+                            if (text) {
+                                sendOpts.caption = text;
+                                sendOpts.isCaptionByUser = true;
+                            }
+                        }
+                        const msg = await window.WWebJS.sendMessage(chat, mediaObj ? "" : text, sendOpts);
                         window.__wwjsSendStage = "done";
                         return {
                             mode: "sent",
@@ -754,9 +799,10 @@ app.post("/api/send", requireApiKey, async (req, res) => {
                     },
                     phone,
                     cachedChatId,
-                    message
+                    message,
+                    mediaPayload
                 ),
-                40000,
+                sendTimeoutMs,
                 "WhatsApp message delivery"
             );
 
@@ -825,21 +871,30 @@ app.post("/api/send", requireApiKey, async (req, res) => {
             const sendStart = Date.now();
             const coldSent = await withTimeout(
                 activeClient.pupPage.evaluate(
-                    async (targetChatId, text) => {
+                    async (targetChatId, text, mediaObj) => {
                         window.__wwjsSendStage = "getChat";
                         const chat = await window.WWebJS.getChat(targetChatId, { getAsModel: false });
                         if (!chat) {
                             window.__wwjsSendStage = "noChat";
                             return { ok: false, reason: "Unable to open WhatsApp chat for this number." };
                         }
-                        window.__wwjsSendStage = "sendMessage";
-                        const msg = await window.WWebJS.sendMessage(chat, text, {
+                        window.__wwjsSendStage = mediaObj ? "sendMedia" : "sendMessage";
+                        const sendOpts = {
                             linkPreview: undefined,
                             parseVCards: false,
                             mentionedJidList: [],
                             ignoreQuoteErrors: true,
                             waitUntilMsgSent: false
-                        });
+                        };
+                        if (mediaObj) {
+                            sendOpts.media = mediaObj;
+                            sendOpts.sendMediaAsDocument = true;
+                            if (text) {
+                                sendOpts.caption = text;
+                                sendOpts.isCaptionByUser = true;
+                            }
+                        }
+                        const msg = await window.WWebJS.sendMessage(chat, mediaObj ? "" : text, sendOpts);
                         window.__wwjsSendStage = "done";
                         return {
                             ok: true,
@@ -847,9 +902,10 @@ app.post("/api/send", requireApiKey, async (req, res) => {
                         };
                     },
                     chatId,
-                    message
+                    message,
+                    mediaPayload
                 ),
-                40000,
+                sendTimeoutMs,
                 "WhatsApp message delivery"
             );
             const sendMs = Date.now() - sendStart;
